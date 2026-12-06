@@ -40,16 +40,50 @@ curl http://localhost:18397/health
 - 训练窗口按搜索事件时间取左闭右开区间。标签事件不晚于截值，同一曝光选截值前最新一条。样本关联曝光版的物料、时刻和接待分，避免用后来补录的版本覆盖特征。窗口最大 31 天，标签基于 worker 计算时已录入的记录。
 - 样本 JSON 支持 `limit` 与 `offset` 分页。演示没有训练模型和个人身份数据。
 
+## 袋料问路排程
+
+居民推着几袋不同物料在出发网格问路：横竖走一格算一分钟，到站即卸。`POST /route-plans`（语义别名 `POST /ask-routes`；operator/admin 可发起，任意登录角色可查）排出每站交哪几袋，每袋只派一次；到达时刻必须落在该站当时生效规则的开放窗口（UTC+8 含开不含关）且启用并接收该物料，才算开门收料。送不齐时 HTTP 仍为 201，结果里给 `missing_bags` 与 `missing_reasons`（`no_accepting_station` / `window_or_rule_unavailable`）。
+
+请求体要点：
+
+- `started_at`（或 `event_at`）加 `start:{"grid_x","grid_y"}`，或直接给顶层 `grid_x/grid_y`；时间为带时区 ISO 字符串。
+- `bags:[{"id?","material"}]`，`id` 缺省取物料名；重复标识自动区分。
+- `stations` 可内联规则：单版本用 `materials/opens/closes/active/intake_score/effective_at`，时序版本用 `revisions:[{effective_at,materials,opens,closes,active}]`，时刻取 `effective_at <= 到达时刻` 的最新版。`use_network:true`（或缺省 `stations`）时从 `drop_points`/`drop_revisions` 按 `started_at` 取生效版本快照，内联站点按 `code` 覆盖。
+- `preference`：`distance`（默认，距离优先）或 `stops`（停站优先）。先最大化交付袋数，再在最高覆盖方案的 `(stops,total_distance)` Pareto 前沿上按声明顺序确定性选取；`pareto_frontier` 返回全部非支配路线。少走路且不多停、或少停且不多走的方案必被选中。
+- `unloads:[{"bag_id","point_code","unloaded_at"}]` 录入实际卸货（含晚到记录）：已交袋全部扣掉，续排锚点取 `unloaded_at` 最大的实际最后卸货地点与时刻。
+- `rule_updates:[站点规则]` 在途中追加新修订/新点位；规则更新使余程不再满足接收条件时，用更新后的规则表与全部卸货记录重算（纯引擎 `remaining_plan_still_valid` 可先判失效，`RouteSession` 封装会话式 `record_unload/update_rules/replan`）。
+
+状态化工作流（结果写入 `route_plans`/`route_unloads`，迁移 `013_route_plans.sql`）：
+
+1. `POST /route-plans` 计算并保存请求快照与结果，返回体即排程 JSON 并带 `id`。
+2. `POST /route-plans/{id}/unloads` 追记实际卸货；同一计划同一袋唯一（冲突按袋更正落点与时刻）。
+3. `POST /route-plans/{id}/replan` 合并库内全部卸货记录与本次 `rule_updates` 重算，新单以 `parent_id` 链接原单。
+4. `GET /route-plans/{id}` 读请求快照、结果与卸货记录；不存在返回 404，输入非法返回 422。
+
+演示剧本（与首页调度同刻同起点，使用种子网络四袋）：
+
+```sh
+curl -s localhost:18397/route-plans -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{
+  "started_at":"2026-12-06T10:00:00+08:00","grid_x":10,"grid_y":10,"use_network":true,
+  "bags":[{"id":"g","material":"glass"},{"id":"p","material":"paper"},
+          {"id":"f","material":"fabric"},{"id":"m","material":"metal"}]}'
+# 推荐：DEPOT(纸,10:01,1格) → CANAL(玻璃+织物,10:04,共4格) → RING(金属,10:09,共9格)
+# stops_count=3 total_distance=9 missing_bags=[]；Pareto 前沿另含 RIVER→CANAL→RING 同指标路线
+```
+
+纯计算引擎在 `backend/domain/route_planner.py`（仅标准库，`plan_route(payload_dict)` 或 `plan_route(start,bags,stations,started_at=...)`，别名 `plan_routes/plan_delivery/ask_route/replan_route`；兼容模块 `domain/bag_routing.py`、`domain/route_planning.py` 与 `backend/route_planner.py`、仓库根 `route_planner.py`），场景与 200 组随机穷举交叉校验在 `backend/tests/test_route_planner.py`，HTTP 处理测试在 `backend/tests/test_route_planner_api.py`（`pytest` 共 224 项）。
+
 ## 技术与运维
 
 | 模块 | 实现 |
 | --- | --- |
 | Web、JWT 和错误处理 | Python 3.11.2、FastAPI，`backend/main.py` 与 `backend/core/` |
 | 策略、开放窗口和曝光 | `backend/domain/serving.py`、`route_cache.py`、`policies.py`，PostgreSQL 快照及 Redis |
+| 袋料问路排程 | `backend/domain/route_planner.py`（纯引擎）、`route_planner_routes.py`、`route_planner_store.py`，`013_route_plans.sql` |
 | 反馈和特征 | `backend/domain/feedback.py`、`samples.py`，业务 SQL 位于 `backend/migrations/` |
 | 网关 | Nginx 转发 API |
 
-枚举 `Material`、`Route`、`Outcome` 在 `backend/domain/contracts.py` 维护，迁移 `010_collection_network.sql`、`011_exposure_history.sql`、`012_learning_samples.sql` 提供持久化限制。五个容器均可用 `docker compose ps` 查看，排查时用 `docker compose logs backend worker`。本地开发从 `backend/` 装载 `requirements.txt` 后用 `uvicorn main:app --reload`，提供 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET`。Compose 端口通过 `GATEWAY_PORT`、`BACKEND_PORT`、`DB_PORT` 配置，`SEED_DEMO` 控制自动导入。共享环境应更换演示口令和密钥。用 `docker compose down -v` 清理本地演示。
+枚举 `Material`、`Route`、`Outcome` 在 `backend/domain/contracts.py` 维护，迁移 `010_collection_network.sql`、`011_exposure_history.sql`、`012_learning_samples.sql`、`013_route_plans.sql` 提供持久化限制。五个容器均可用 `docker compose ps` 查看，排查时用 `docker compose logs backend worker`。本地开发从 `backend/` 装载 `requirements.txt` 后用 `uvicorn main:app --reload`，提供 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET`。Compose 端口通过 `GATEWAY_PORT`、`BACKEND_PORT`、`DB_PORT` 配置，`SEED_DEMO` 控制自动导入。共享环境应更换演示口令和密钥。用 `docker compose down -v` 清理本地演示。
 
 MIT 许可。详见 [LICENSE](LICENSE)。
 
@@ -65,15 +99,18 @@ MIT 许可。详见 [LICENSE](LICENSE)。
 │   │   ├── auth_routes.py   登录和身份查询接口
 │   │   ├── jobs.py          后台任务入队与状态查询
 │   │   └── queue_worker.py  从 PostgreSQL 取任务，执行后记录结果并更新 Redis 心跳
-│   ├── domain/              回收站点版本、在线查询与降级、曝光反馈和训练样本
+│   ├── domain/              回收站点版本、在线查询与降级、曝光反馈、训练样本与袋料排程
 │   │   ├── routes.py        业务 API 的路由入口
 │   │   ├── route_cache.py   管理 Redis 的站点查询缓存
 │   │   ├── serving.py       按版本与开放时段提供查询、降级和曝光记录
+│   │   ├── route_planner.py 多袋网格问路的纯函数排程引擎（Pareto 选路、续排重算）
+│   │   ├── route_planner_routes.py / route_planner_store.py 问路 HTTP 接口与排程持久化
 │   │   ├── feedback.py      保存与曝光关联的反馈和更正
 │   │   ├── samples.py       根据曝光原特征与反馈截点生成训练样本
 │   │   ├── tasks.py         为 worker 注册本项目的异步任务
 │   │   └── seed.py          准备业务演示数据
-│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖回收网络、曝光历史和学习样本
+│   ├── tests/               排程引擎场景/穷举校验与 HTTP 处理测试（pytest）
+│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖回收网络、曝光历史、学习样本与排程单
 │   │   └── 001_core.sql     创建账号、审计事件和任务队列表
 │   └── scripts/             演示环境初始化命令
 │       └── seed_demo.py     初始化演示账号并导入业务样例
